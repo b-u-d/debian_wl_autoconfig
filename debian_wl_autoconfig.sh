@@ -1,176 +1,269 @@
 #!/bin/sh
+set -eu
+
+# A shell opened with plain `su` has no sbin directories in its PATH
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
 WL_CONF="/etc/systemd/network/30-wlan.network"
-KERNEL_VERSION=$(uname -r | sed 's,[^-]*-[^-]*-,,')
+MOK_CERT="/var/lib/dkms/mok.pub"
+KERNEL=$(uname -r)
+# 6.1.0-50-amd64, 6.12.117+deb13-amd64 and 6.12.117+deb13-rt-amd64 -> amd64, amd64, rt-amd64
+FLAVOUR=$(echo "$KERNEL" | sed -E 's/^[^-]*-([0-9]+-)?//')
+
+die() {
+	echo "ERROR: $*" >&2
+	exit 1
+}
 
 confirm_prompt() {
-	read -p "Continue? [Y/n]: " choice
+	printf '%s [y/N]: ' "$1"
+	read -r choice
 	case "$choice" in
-	[Yy]* | "") return 0 ;; # Yes
-	*) return 1 ;;          # No
+	[Yy]*) return 0 ;;
+	*) return 1 ;;
 	esac
 }
 
-# Check for an internet connection
-check_internet() {
-    for ip in 1.1.1.1 8.8.8.8; do
-        if ping -c 5 -W 5 "$ip" >/dev/null 2>&1; then
-            return 0 # Success
-        fi
-    done
-    return 1 # Failure
+is_installed() {
+	dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
 }
 
-# Check if all the required packages are installed
-check_pkgs() {
-	for pkg in "linux-image-$KERNEL_VERSION" "linux-headers-$KERNEL_VERSION" "broadcom-sta-dkms"; do
-		if ! dpkg-query -W -f='${Status}' "$pkg" | grep -q "install ok installed"; then
-			return 1 # Package not installed
-		fi
+check_system() {
+	[ "$(id -u)" -eq 0 ] || die "Run this script as root."
+	case "$(dpkg --print-architecture)" in
+	amd64 | i386) ;;
+	*) die "Broadcom only provides the wl driver for amd64 and i386." ;;
+	esac
+}
+
+# wl can crash the kernel at every boot when Indirect Branch Tracking is active (Intel 11th gen and newer)
+check_ibt() {
+	if grep -qw ibt /proc/cpuinfo && grep -qs '^CONFIG_X86_KERNEL_IBT=y' "/boot/config-$KERNEL"; then
+		die "wl is incompatible with the IBT protection of your CPU. It only works with the kernel option ibt=off, which makes kernel exploits easier. Using another Wi-Fi card is safer."
+	fi
+}
+
+# Only use wl where it is needed: it is closed source and gets no security fixes
+check_device() {
+	needs_wl=""
+	open_driver=""
+	for dev in /sys/bus/pci/devices/*; do
+		[ "$(cat "$dev/vendor" 2>/dev/null)" = 0x14e4 ] || continue
+		case "$(cat "$dev/device")" in
+		0x4313 | 0x432a | 0x432d | 0x4358 | 0x4359 | 0x4360 | 0x4365 | 0x43a0 | 0x43b1)
+			needs_wl=yes ;;
+		0x4311 | 0x4312 | 0x4315 | 0x4328 | 0x4329 | 0x432b | 0x432c | 0x4331)
+			open_driver="b43 (package firmware-b43-installer, in contrib)" ;;
+		0x0576 | 0x4353 | 0x4357 | 0x4727)
+			open_driver="brcmsmac (package firmware-brcm80211, in non-free-firmware)" ;;
+		esac
 	done
-	return 0 # All packages installed
-}
 
-# Check if the broadcom-package is available
-check_apt_wl() {
-	if ! apt-cache show broadcom-sta-dkms >/dev/null 2>&1; then
-		echo "Unable to install package: broadcom-sta-dkms"
-		echo "Ensure you have the non-free repository enabled in /etc/apt/sources.list"
-		exit 1 # Unable to continue without access to the driver installation files
+	if [ -z "$needs_wl" ]; then
+		[ -n "$open_driver" ] || die "No Broadcom chip that uses the wl driver was found."
+		echo "Your chip is supported by the open source driver $open_driver."
+		echo "Use that instead if you can. If broadcom-sta-dkms is installed, purge it first: it blocks the open drivers."
 	fi
+
+	echo "WARNING: wl is a closed source driver from 2015 without security updates."
+	echo "Known flaws in it (CVE-2019-9501 and CVE-2019-9502, possible code execution over Wi-Fi) may be unfixed."
+	echo "Replacing the Wi-Fi card with one that has an open source driver is the only full solution."
+	confirm_prompt "Install wl anyway?" || exit 1
+
+	for dev in /sys/bus/pci/drivers/b44/*:*; do
+		[ -e "$dev" ] || continue
+		echo "WARNING: this machine has a wired network card that uses b44, which stops working with wl."
+		confirm_prompt "Continue?" || exit 1
+	done
 }
 
-# Install the broadcom wl drivers and required packages
 install_broadcom_wl() {
-	if check_internet; then
-		echo "Updating list of available packages..."
-		sudo apt -y update >/dev/null 2>&1
+	echo "Updating list of available packages..."
+	apt-get update || echo "Unable to update the package list, trying to continue without it."
 
-		if ! check_pkgs; then
-
-			for pkg in "linux-image-$KERNEL_VERSION" "linux-headers-$KERNEL_VERSION"; do
-				if ! dpkg-query -W -f='${Status}' "$pkg" | grep -q "install ok installed"; then
-					echo "Installing required package: $pkg..."
-					sudo apt -y install "$pkg" >/dev/null 2>&1
-				fi
-			done
-
-			# Check for the broadcom package availability
-			check_apt_wl
-
-			if ! dpkg-query -W -f='${Status}' broadcom-sta-dkms | grep -q "install ok installed"; then
-				echo "Installing Broadcom wl drivers: broadcom-sta-dkms..."
-				sudo apt -y install broadcom-sta-dkms >/dev/null 2>&1
-			fi
-		fi
-	else
-		if check_pkgs; then
-			echo "Required packages are installed, but cannot update package list without internet."
-			if ! confirm_prompt; then
-				exit 1
-			fi
-		else
-			echo "ERROR: Unable to install Broadcom wl drivers."
-			echo "Ensure you have a working internet connection and the non-free repository enabled."
-			exit 1
-		fi
+	if ! apt-cache show broadcom-sta-dkms >/dev/null 2>&1; then
+		die "broadcom-sta-dkms is not available. Add the non-free component to your APT sources (/etc/apt/sources.list or /etc/apt/sources.list.d/) and try again."
 	fi
+
+	# The unversioned package makes sure that wl is rebuilt after kernel upgrades.
+	# Match the version of the installed kernel, which may come from backports.
+	headers="linux-headers-$FLAVOUR"
+	version=$(dpkg-query -W -f='${Version}' "linux-image-$FLAVOUR" 2>/dev/null || true)
+	if [ -n "$version" ] && ! is_installed "$headers" && apt-cache madison "$headers" | grep -qF " $version "; then
+		headers="$headers=$version"
+	fi
+
+	if ! is_installed "linux-headers-$KERNEL" && ! apt-cache show "linux-headers-$KERNEL" >/dev/null 2>&1; then
+		apt-get -y install "linux-image-$FLAVOUR" "linux-headers-$FLAVOUR"
+		die "The headers for the running kernel ($KERNEL) are no longer available. Reboot into the current kernel and run this script again."
+	fi
+
+	# openssl has to be there before the driver is built, otherwise DKMS can't sign it
+	apt-get -y install "linux-headers-$KERNEL" "$headers" openssl mokutil
+	apt-get -y install broadcom-sta-dkms ||
+		die "Unable to install broadcom-sta-dkms. With a backports kernel, install it from backports too."
+
+	# Unloading the conflicting modules can cut the connection these are downloaded over
+	apt-get -y --download-only install wpasupplicant systemd-resolved
+}
+
+secure_boot_enabled() {
+	mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"
+}
+
+module_ready() {
+	modinfo -k "$KERNEL" wl >/dev/null 2>&1 || return 1
+	! secure_boot_enabled || [ -n "$(modinfo -k "$KERNEL" -F signer wl)" ]
+}
+
+check_module() {
+	if ! module_ready; then
+		echo "Rebuilding the wl module for $KERNEL..."
+		dpkg-reconfigure broadcom-sta-dkms || true
+		module_ready || die "The wl module was not built or signed for $KERNEL. See /var/lib/dkms/broadcom-sta/ for the build log."
+	fi
+
+	secure_boot_enabled || return 0
+	[ -f "$MOK_CERT" ] || die "Secure Boot is enabled, but the DKMS signing certificate ($MOK_CERT) is missing."
+	case "$(mokutil --test-key "$MOK_CERT" 2>&1 || true)" in
+	*"enrollment request"*) ;;
+	*"not enrolled"*)
+		echo "Secure Boot is enabled. Choose a one-time password to enroll the key that signs the driver."
+		mokutil --import "$MOK_CERT"
+		;;
+	*) return 0 ;; # Already trusted
+	esac
+	echo "Reboot, select \"Enroll MOK\", enter the one-time password and run this script again."
+	exit 0
 }
 
 configure_modules() {
-	echo "Unloading conflicting modules (b44 b43 b43legacy ssb brcmsmac bcma)..."
-	sudo modprobe -r b44 b43 b43legacy ssb brcmsmac bcma
+	echo "Unloading conflicting modules (b43 b43legacy b44 brcmsmac bcma ssb)..."
+	for module in b43 b43legacy b44 brcmsmac bcma ssb; do
+		modprobe -r "$module" 2>/dev/null || true # Not loaded or not available on this kernel
+	done
 	echo "Loading the wl module..."
-	sudo modprobe wl
+	modprobe wl || die "Unable to load the wl module. Reboot and run this script again."
+	udevadm settle
 }
 
-install_wpa_supplicant() {
-	if ! dpkg-query -W -f='${Status}' wpasupplicant | grep -q "install ok installed"; then
-		echo "Installing required package: wpasupplicant..."
-		sudo apt -y install wpasupplicant >/dev/null 2>&1
+find_network_interface() {
+	for dev in /sys/class/net/*; do
+		if [ "$(basename "$(readlink "$dev/device/driver" || true)")" = wl ]; then
+			INTERFACE=$(basename "$dev")
+			WPA_CONF="/etc/wpa_supplicant/wpa_supplicant-$INTERFACE.conf"
+			echo "Found wireless interface: $INTERFACE"
+			return 0
+		fi
+	done
+	die "wl is loaded but there is no wireless interface. Reboot and run this script again."
+}
+
+# Leave the interface alone if something else already manages it
+check_network_manager() {
+	if systemctl is-active --quiet NetworkManager; then
+		echo "Driver installed. NetworkManager is running, use it to connect (e.g. nmtui)."
+		exit 0
+	fi
+	if grep -rqsE "^[[:space:]]*iface[[:space:]]+${INTERFACE}[[:space:]]" /etc/network/interfaces /etc/network/interfaces.d; then
+		echo "Driver installed. $INTERFACE is already configured in /etc/network/interfaces, use: ifup $INTERFACE"
+		exit 0
 	fi
 }
 
-purge_ifupdown() {
-	if dpkg-query -W -f='${Status}' ifupdown | grep -q "install ok installed"; then
-		echo "Purge package: ifupdown? (Purging ifupdown is recommended to reduce unintended side-effects)"
-		if confirm_prompt; then
-			echo "Backing up interfaces configuration..."
-			sudo mv /etc/network/interfaces{,.save} >/dev/null 2>&1
-			sudo mv /etc/network/interfaces.d{,.save} >/dev/null 2>&1
-			echo "Purging Package: ifupdown..."
-			sudo apt -y remove --purge ifupdown >/dev/null 2>&1
+install_network_services() {
+	# Installing resolved replaces /etc/resolv.conf, keep its servers for existing connections
+	if ! is_installed systemd-resolved; then
+		servers=$(awk '$1 == "nameserver" { printf "%s ", $2 }' /etc/resolv.conf 2>/dev/null || true)
+		if [ -n "$servers" ]; then
+			mkdir -p /etc/systemd/resolved.conf.d
+			printf '[Resolve]\nFallbackDNS=%s\n' "$servers" >/etc/systemd/resolved.conf.d/30-wlan.conf
 		fi
 	fi
-}
-
-# Reads input for network interface choice
-choose_network_interface() {
-	echo "Available network interfaces:"
-	ip -o link show | awk -F': ' '{print $2}' | grep -v lo
-	read -p "Enter the network interface for your wireless device (e.g., wlan0): " INTERFACE
-
-	# Validate the interface
-	if ! ip link show "$INTERFACE" >/dev/null 2>&1; then
-		echo "Invalid network interface: $INTERFACE" >&2
-		exit 1
-	fi
-
-	WPA_CONF="/etc/wpa_supplicant/wpa_supplicant-$INTERFACE.conf"
+	apt-get -y install wpasupplicant systemd-resolved
 }
 
 # Creates wireless interface configuration file
 create_wl_conf() {
 	echo "Creating wireless interface configuration file ($WL_CONF)"
-	{
-		echo "[Match]"
-		echo "name=$INTERFACE"
-		echo "Type=wlan"
-		echo "WLANInterfaceType=station"
-		echo ""
-		echo "[Network]"
-		echo "DHCP=ipv4"
-		echo ""
-		echo "[DHCP]"
-		echo "UseDNS=yes"
-	} | sudo tee "$WL_CONF" >/dev/null 2>&1
+	cat >"$WL_CONF" <<-END
+		[Match]
+		Name=$INTERFACE
+
+		[Network]
+		DHCP=ipv4
+		LLMNR=no
+	END
+	chmod 644 "$WL_CONF" # Has to be readable by systemd-networkd
 }
 
 # Creates wpa_supplicant configuration file
 create_wpa_conf() {
-	read -p "Enter SSID: " SSID
-	read -p "Enter PSK: " PSK
+	if [ -e "$WPA_CONF" ]; then
+		chmod 600 "$WPA_CONF" # Older versions of this script left it readable for everyone
+		confirm_prompt "$WPA_CONF already exists. Replace it?" || return 0
+	fi
+
+	printf 'Enter SSID: '
+	IFS= read -r SSID
+	[ -n "$SSID" ] || die "The SSID is empty."
+	printf 'Enter passphrase (8 to 63 characters, hidden): '
+	if [ -t 0 ]; then
+		trap 'stty echo' EXIT
+		trap 'exit 1' INT TERM
+		stty -echo
+	fi
+	# Reads the passphrase itself: arguments are visible to all users, and version 2.11 only accepts a terminal
+	network=$(wpa_passphrase "$SSID") || die "Invalid SSID or passphrase."
+	if [ -t 0 ]; then
+		stty echo
+		trap - EXIT INT TERM
+	fi
+	echo
 
 	echo "Creating wpa_supplicant configuration file ($WPA_CONF)"
+	tmp=$(mktemp "$WPA_CONF.XXXXXX") # Only readable by root
 	{
-		echo "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev"
+		echo "ctrl_interface=/run/wpa_supplicant"
 		echo "update_config=1"
-		wpa_passphrase "$SSID" "$PSK"
-	} | sudo tee "$WPA_CONF" >/dev/null 2>&1
+		# Drop the plain text passphrase, refuse WPA1 and TKIP
+		printf '%s\n' "$network" | sed -e '/^[[:space:]]*#/d' -e '/^}/i\
+	key_mgmt=WPA-PSK\
+	proto=RSN\
+	pairwise=CCMP'
+	} >"$tmp"
+	mv "$tmp" "$WPA_CONF"
 }
 
 enable_services() {
-	echo "Enabling service: wpa_supplicant@$INTERFACE.service"
-	sudo systemctl enable --now wpa_supplicant@"$INTERFACE".service >/dev/null 2>&1
-	echo "Enabling service: systemd-networkd"
-	sudo systemctl enable --now systemd-networkd >/dev/null 2>&1
+	for service in systemd-resolved systemd-networkd "wpa_supplicant@$INTERFACE"; do
+		echo "Enabling service: $service"
+		systemctl enable "$service"
+		systemctl restart "$service"
+	done
 }
 
-obtain_ip() {
-	echo "Using DHCP to obtain an IP..."
-	sudo dhclient "$INTERFACE" >/dev/null 2>&1
+check_connection() {
+	echo "Waiting for an IP address..."
+	/usr/lib/systemd/systemd-networkd-wait-online --interface="$INTERFACE:routable" --timeout=60 ||
+		die "Not connected. Check the passphrase and see: journalctl -b -u wpa_supplicant@$INTERFACE -u systemd-networkd"
 }
 
 ################################# MAIN #################################
 
+check_system
+check_device
+check_ibt
 install_broadcom_wl
+check_module
 configure_modules
-install_wpa_supplicant
-purge_ifupdown
-choose_network_interface
-create_wl_conf
+find_network_interface
+check_network_manager
+install_network_services # networkd needs resolved to apply the DNS servers it gets from DHCP
 create_wpa_conf
+create_wl_conf
 enable_services
-obtain_ip
+check_connection
 
 echo "Complete."
