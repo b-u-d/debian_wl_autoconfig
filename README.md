@@ -16,6 +16,8 @@ Only if your chip has no working open source driver. The script checks this for 
 
 **Security:** wl is a closed source driver from 2015 without security updates. Known flaws in it, such as [CVE-2019-9501](https://security-tracker.debian.org/tracker/CVE-2019-9501) and [CVE-2019-9502](https://security-tracker.debian.org/tracker/CVE-2019-9502), may be unfixed, and no script can change that. If you can, replace the Wi-Fi card instead.
 
+**Newer Intel CPUs:** wl is incompatible with a kernel protection (IBT) used on 11th generation and newer Intel CPUs. The script stops there instead of risking a crash at every boot.
+
 ## Requirements
 
 - A [Broadcom wireless LAN chip](https://wiki.debian.org/wl) that needs wl, on amd64 or i386

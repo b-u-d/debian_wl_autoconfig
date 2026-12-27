@@ -11,7 +11,8 @@ setup() {
 	name=$1
 	R=$(mktemp -d "$TMP/XXXXXX")
 	mkdir -p "$R/bin" "$R/sys/bus/pci/devices/0" "$R/sys/class/net/lo" "$R/sys/class/net/wlp3s0/device" \
-		"$R/etc/wpa_supplicant" "$R/etc/systemd/network" "$R/etc/network" "$R/var/lib/dkms" "$R/usr/lib/systemd"
+		"$R/etc/wpa_supplicant" "$R/etc/systemd/network" "$R/etc/network" "$R/var/lib/dkms" "$R/usr/lib/systemd" "$R/proc" "$R/boot"
+	echo "flags : fpu" >"$R/proc/cpuinfo"
 	echo 0x14e4 >"$R/sys/bus/pci/devices/0/vendor"
 	echo "$2" >"$R/sys/bus/pci/devices/0/device"
 	ln -s ../../../bus/pci/drivers/wl "$R/sys/class/net/wlp3s0/device/driver"
@@ -31,7 +32,7 @@ printf "network={\n\tssid=\"%s\"\n\t#psk=\"%s\"\n\tpsk=abc123\n}\n" "$1" "$p"'
 	mv "$R/bin/systemd-networkd-wait-online" "$R/usr/lib/systemd/"
 
 	sed -e "s#^PATH=.*#PATH=$R/bin:/usr/bin:/bin#" \
-		-e "s#/sys/#$R/sys/#g; s#/etc/#$R/etc/#g; s#/var/lib#$R/var/lib#g; s#/usr/lib/systemd#$R/usr/lib/systemd#g" \
+		-e "s#/sys/#$R/sys/#g; s#/etc/#$R/etc/#g; s#/var/lib#$R/var/lib#g; s#/usr/lib/systemd#$R/usr/lib/systemd#g; s#/proc/#$R/proc/#g; s#/boot/#$R/boot/#g" \
 		debian_wl_autoconfig.sh >"$R/script.sh"
 	CONF="$R/etc/wpa_supplicant/wpa_supplicant-wlp3s0.conf"
 }
@@ -103,6 +104,14 @@ hasnt "$R/log" apt-get
 
 setup "does nothing without a matching chip" 0x43ba
 run 1 ""
+hasnt "$R/log" apt-get
+
+setup "refuses CPUs where wl can crash the kernel" 0x43b1
+echo "flags : fpu ibt" >"$R/proc/cpuinfo"
+echo CONFIG_X86_KERNEL_IBT=y >"$R/boot/config-6.12.117+deb13-amd64"
+run 1 "y
+"
+has "$R/out" ibt=off
 hasnt "$R/log" apt-get
 
 setup "enrolls the signing key before loading the driver" 0x43b1
