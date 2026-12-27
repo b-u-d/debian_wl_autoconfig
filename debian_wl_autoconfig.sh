@@ -37,6 +37,13 @@ check_system() {
 	esac
 }
 
+# wl can crash the kernel at every boot when Indirect Branch Tracking is active (Intel 11th gen and newer)
+check_ibt() {
+	if grep -qw ibt /proc/cpuinfo && grep -qs '^CONFIG_X86_KERNEL_IBT=y' "/boot/config-$KERNEL"; then
+		die "wl is incompatible with the IBT protection of your CPU. It only works with the kernel option ibt=off, which makes kernel exploits easier. Using another Wi-Fi card is safer."
+	fi
+}
+
 # Only use wl where it is needed: it is closed source and gets no security fixes
 check_device() {
 	needs_wl=""
@@ -159,7 +166,7 @@ check_network_manager() {
 		echo "Driver installed. NetworkManager is running, use it to connect (e.g. nmtui)."
 		exit 0
 	fi
-	if grep -rqsE "^[[:space:]]*iface[[:space:]]+$INTERFACE[[:space:]]" /etc/network/interfaces /etc/network/interfaces.d; then
+	if grep -rqsE "^[[:space:]]*iface[[:space:]]+${INTERFACE}[[:space:]]" /etc/network/interfaces /etc/network/interfaces.d; then
 		echo "Driver installed. $INTERFACE is already configured in /etc/network/interfaces, use: ifup $INTERFACE"
 		exit 0
 	fi
@@ -200,23 +207,20 @@ create_wpa_conf() {
 
 	printf 'Enter SSID: '
 	IFS= read -r SSID
-	printf 'Enter passphrase (hidden): '
+	[ -n "$SSID" ] || die "The SSID is empty."
+	printf 'Enter passphrase (8 to 63 characters, hidden): '
 	if [ -t 0 ]; then
 		trap 'stty echo' EXIT
 		trap 'exit 1' INT TERM
 		stty -echo
 	fi
-	IFS= read -r PSK
+	# Reads the passphrase itself: arguments are visible to all users, and version 2.11 only accepts a terminal
+	network=$(wpa_passphrase "$SSID") || die "Invalid SSID or passphrase."
 	if [ -t 0 ]; then
 		stty echo
 		trap - EXIT INT TERM
 	fi
 	echo
-
-	[ -n "$SSID" ] || die "The SSID is empty."
-	[ "${#PSK}" -le 63 ] || die "The passphrase is longer than 63 characters." # wpa_passphrase would cut it off
-	# Passed on stdin, arguments are visible to all users
-	network=$(printf '%s\n' "$PSK" | wpa_passphrase "$SSID") || die "Invalid SSID or passphrase."
 
 	echo "Creating wpa_supplicant configuration file ($WPA_CONF)"
 	tmp=$(mktemp "$WPA_CONF.XXXXXX") # Only readable by root
@@ -250,6 +254,7 @@ check_connection() {
 
 check_system
 check_device
+check_ibt
 install_broadcom_wl
 check_module
 configure_modules

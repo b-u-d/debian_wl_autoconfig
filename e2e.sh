@@ -30,7 +30,17 @@ echo 0x14e4 >pci/0/vendor
 echo 0x43b1 >pci/0/device
 sed -e "s#/sys/bus/pci/devices#$PWD/pci#" -e 's/" = wl \]/" = mac80211_hwsim ]/' debian_wl_autoconfig.sh >script.sh
 
-printf 'y\nmy net\n%s\n' "$SECRET" | sh script.sh
+# expect provides the terminal that wpa_passphrase needs
+export SECRET
+expect -c 'set timeout 900
+	spawn sh script.sh
+	expect "Install wl anyway?" { send "y\r" }
+	expect "Enter SSID:" { send "my net\r" }
+	expect "Enter passphrase" { sleep 1; send -- "$env(SECRET)\r" }
+	expect eof
+	exit [lindex [wait] 3]' | tee output
+grep '^Complete' output
+if grep -F "$SECRET" output; then exit 1; fi
 
 echo "Checking the result..."
 lsmod | grep '^wl '

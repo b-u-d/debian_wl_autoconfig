@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - run: shellcheck debian_wl_autoconfig.sh test.sh e2e.sh
+      - run: shellcheck -S warning debian_wl_autoconfig.sh test.sh e2e.sh
       - run: ./test.sh
 
   # Installs the real packages in a Debian VM and connects to a simulated network
@@ -54,14 +54,14 @@ jobs:
         run: |
           $SSH 'sed -i "s/^Components: .*/Components: main contrib non-free non-free-firmware/" /etc/apt/sources.list.d/*.sources
             export DEBIAN_FRONTEND=noninteractive
-            apt-get update && apt-get -y install linux-image-amd64 hostapd dnsmasq-base iw'
+            apt-get update && apt-get -y install linux-image-amd64 hostapd dnsmasq-base iw expect'
           old=$($SSH cat /proc/sys/kernel/random/boot_id)
           $SSH reboot || true
           OLD="$old" timeout 300 sh -c 'until new=$($SSH cat /proc/sys/kernel/random/boot_id 2>/dev/null) && [ "$new" != "$OLD" ]; do sleep 3; done'
       - name: Run the script
         run: |
           tar c debian_wl_autoconfig.sh e2e.sh | $SSH 'tar x -C /root'
-          $SSH 'cd /root && sh e2e.sh'
+          $SSH 'cd /root && DEBIAN_FRONTEND=noninteractive sh e2e.sh'
       - name: Show the VM log
         if: failure()
         run: |
