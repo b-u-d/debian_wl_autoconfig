@@ -46,7 +46,7 @@ stub() {
 # run <expected exit status> <input>
 run() {
 	status=0
-	printf '%s' "$2" | sh "$R/script.sh" >"$R/out" 2>&1 || status=$?
+	printf '%s' "$2" | (umask 077 && sh "$R/script.sh") >"$R/out" 2>&1 || status=$?
 	[ "$status" -eq "$1" ] || fail "exit status $status instead of $1"
 }
 
@@ -58,6 +58,7 @@ fail() {
 has() { grep -qF -- "$2" "$1" || fail "'$2' not in $1"; }
 hasnt() { ! grep -qF -- "$2" "$1" || fail "'$2' in $1"; }
 is_private() { [ "$(ls -l "$1" | cut -c1-10)" = "-rw-------" ] || fail "$1 is readable by others"; }
+is_public() { [ "$(ls -l "$1" | cut -c1-10)" = "-rw-r--r--" ] || fail "$1 is not readable by services"; }
 
 setup "connects without exposing the passphrase" 0x43b1
 echo old >"$CONF"
@@ -74,7 +75,10 @@ hasnt "$CONF" "$SECRET"
 hasnt "$R/log" "$SECRET"
 hasnt "$R/out" "$SECRET"
 is_private "$CONF"
+hasnt "$CONF" update_config
 has "$R/etc/systemd/network/30-wlan.network" "Name=wlp3s0"
+is_public "$R/etc/systemd/network/30-wlan.network"
+is_public "$R/etc/systemd/resolved.conf.d/30-wlan.conf"
 has "$R/log" "apt-get -y install linux-headers-6.12.117+deb13-amd64 linux-headers-amd64 "
 has "$R/log" "systemctl restart wpa_supplicant@wlp3s0"
 has "$R/etc/systemd/resolved.conf.d/30-wlan.conf" "FallbackDNS=192.0.2.1"

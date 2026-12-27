@@ -4,6 +4,7 @@ set -eu
 # A shell opened with plain `su` has no sbin directories in its PATH
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
+umask 022 # systemd-networkd and systemd-resolved don't run as root and have to read their configuration
 
 WL_CONF="/etc/systemd/network/30-wlan.network"
 MOK_CERT="/var/lib/dkms/mok.pub"
@@ -195,7 +196,7 @@ create_wl_conf() {
 		DHCP=ipv4
 		LLMNR=no
 	END
-	chmod 644 "$WL_CONF" # Has to be readable by systemd-networkd
+	chmod 644 "$WL_CONF" # An existing file keeps its old permissions
 }
 
 # Creates wpa_supplicant configuration file
@@ -226,7 +227,7 @@ create_wpa_conf() {
 	tmp=$(mktemp "$WPA_CONF.XXXXXX") # Only readable by root
 	{
 		echo "ctrl_interface=/run/wpa_supplicant"
-		echo "update_config=1"
+		# No update_config=1: when wpa_supplicant 2.10 saves this file, it makes it readable for everyone
 		# Drop the plain text passphrase, refuse WPA1 and TKIP
 		printf '%s\n' "$network" | sed -e '/^[[:space:]]*#/d' -e '/^}/i\
 	key_mgmt=WPA-PSK\
