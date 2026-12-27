@@ -2,6 +2,7 @@
 # Runs the script on a real Debian system, as root. Only for disposable VMs, see .github/workflows/test.yml.
 # Everything is real except the chip: its PCI ID is faked and mac80211_hwsim provides the wireless interface.
 set -eu
+# shellcheck disable=SC2089 # The quotes are part of the passphrase
 SECRET='pass "word" \1#x'
 
 modprobe mac80211_hwsim radios=2
@@ -31,6 +32,7 @@ echo 0x43b1 >pci/0/device
 sed -e "s#/sys/bus/pci/devices#$PWD/pci#" -e 's/" = wl \]/" = mac80211_hwsim ]/' debian_wl_autoconfig.sh >script.sh
 
 # expect provides the terminal that wpa_passphrase needs
+# shellcheck disable=SC2090
 export SECRET
 expect -c 'set timeout 900
 	spawn sh script.sh
